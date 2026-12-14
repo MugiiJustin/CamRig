@@ -1,0 +1,201 @@
+const int M1_ENABLE_PIN = 2;
+const int M2_ENABLE_PIN = 3;
+const int M3_ENABLE_PIN = 4;
+const int M4_ENABLE_PIN = 5;
+
+const int M1_DIR_PIN    = 6;
+const int M1_STEP_PIN   = 7;
+const int M2_DIR_PIN    = 8;
+const int M2_STEP_PIN   = 9;
+const int M3_DIR_PIN    = 10;
+const int M3_STEP_PIN   = 11;
+const int M4_DIR_PIN    = 12;
+const int M4_STEP_PIN   = A0;
+
+const int M1_REV_BTN_PIN = A4;
+const int M2_REV_BTN_PIN = A3;
+const int M3_REV_BTN_PIN = A2;
+const int M4_REV_BTN_PIN = A1;
+
+const int BOUND_MODE_SW_PIN = A5;
+
+const int JOYSTICK_X_PIN = A6;
+const int JOYSTICK_Y_PIN = A7;
+
+const unsigned long START_DELAY_US  = 400; // Initial half-period for button soft start
+const unsigned long TARGET_DELAY_US = 120; // Steady smooth jog half-period
+const unsigned long RAMP_STEP_US    = 4;   // Acceleration step per pulse
+
+const unsigned long JOY_SLOW_DELAY_US = 500; // Speed just outside center deadzone
+const unsigned long JOY_FAST_DELAY_US = 120; // Top speed at full joystick deflection
+const int JOY_CENTER   = 512;
+const int JOY_DEADZONE = 50;  // Ignores readings between 462 and 562
+
+const bool JOY_INVERT = true;
+
+const long DEFAULT_MAX_STEPS = 3200;
+
+const uint8_t REVERSE_DIR = LOW;
+
+unsigned long lastSendMs = 0;
+
+enum TrimMode {
+  TRIM_NONE,
+  TRIM_LOWER,
+  TRIM_UPPER
+};
+
+struct StepperJog {
+  uint8_t enablePin;
+  uint8_t dirPin;
+  uint8_t stepPin;
+  uint8_t revBtnPin;
+  unsigned long currentDelayUs;
+  unsigned long lastToggleUs;
+  bool stepState;
+  long currentSteps;
+  long maxSteps;
+  TrimMode activeTrim;
+};
+
+StepperJog motors[4] = {
+  { M1_ENABLE_PIN, M1_DIR_PIN, M1_STEP_PIN, M1_REV_BTN_PIN, START_DELAY_US, 0, false, 0, DEFAULT_MAX_STEPS, TRIM_NONE },
+  { M2_ENABLE_PIN, M2_DIR_PIN, M2_STEP_PIN, M2_REV_BTN_PIN, START_DELAY_US, 0, false, 0, DEFAULT_MAX_STEPS, TRIM_NONE },
+  { M3_ENABLE_PIN, M3_DIR_PIN, M3_STEP_PIN, M3_REV_BTN_PIN, START_DELAY_US, 0, false, 0, DEFAULT_MAX_STEPS, TRIM_NONE },
+  { M4_ENABLE_PIN, M4_DIR_PIN, M4_STEP_PIN, M4_REV_BTN_PIN, START_DELAY_US, 0, false, 0, DEFAULT_MAX_STEPS, TRIM_NONE }
+};
+
+void rampSpeedUp(StepperJog &motor) {
+  if (motor.currentDelayUs > TARGET_DELAY_US) {
+    if (motor.currentDelayUs - TARGET_DELAY_US > RAMP_STEP_US) {
+      motor.currentDelayUs -= RAMP_STEP_US;
+    } else {
+      motor.currentDelayUs = TARGET_DELAY_US;
+    }
+  }
+}
+
+void stopMotor(StepperJog &motor) {
+  motor.currentDelayUs = START_DELAY_US;
+  motor.stepState = false;
+  digitalWrite(motor.stepPin, LOW);
+  digitalWrite(motor.enablePin, HIGH);
+}
+
+void stepMotor(StepperJog &motor, uint8_t dir, unsigned long delayUs, unsigned long nowUs, bool useRamp, bool enforceLimits) {
+  if (enforceLimits) {
+    if (dir == REVERSE_DIR && motor.currentSteps <= 0) {
+      stopMotor(motor);
+      return;
+    }
+    if (dir != REVERSE_DIR && motor.currentSteps >= motor.maxSteps) {
+      stopMotor(motor);
+      return;
+    }
+  }
+
+  digitalWrite(motor.enablePin, LOW);
+  digitalWrite(motor.dirPin, dir);
+
+  if (nowUs - motor.lastToggleUs >= delayUs) {
+    motor.lastToggleUs = nowUs;
+    motor.stepState = !motor.stepState;
+    digitalWrite(motor.stepPin, motor.stepState);
+
+    if (!motor.stepState) {
+      if (dir == REVERSE_DIR) {
+        motor.currentSteps--;
+      } else {
+        motor.currentSteps++;
+      }
+
+      if (useRamp) {
+        rampSpeedUp(motor);
+      }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(BOUND_MODE_SW_PIN, INPUT_PULLUP);
+
+  for (int i = 0; i < 4; i++) {
+    pinMode(motors[i].enablePin, OUTPUT);
+    pinMode(motors[i].dirPin, OUTPUT);
+    pinMode(motors[i].stepPin, OUTPUT);
+    pinMode(motors[i].revBtnPin, INPUT_PULLUP);
+
+    // Keep all drivers disabled at startup so motors stay cool and silent
+    digitalWrite(motors[i].enablePin, HIGH);
+    digitalWrite(motors[i].dirPin, REVERSE_DIR);
+    digitalWrite(motors[i].stepPin, LOW);
+  }
+}
+
+void loop() {
+  unsigned long nowUs = micros();
+
+  if (millis() - lastSendMs >= 50) {
+    lastSendMs = millis();
+    long pos = 0;
+    if (motors[0].maxSteps > 0) {
+      pos = constrain(motors[0].currentSteps * 1000L / motors[0].maxSteps, 0, 1000);
+    }
+    Serial.println(pos);
+  }
+
+  int joyY = analogRead(JOYSTICK_Y_PIN);
+  if (JOY_INVERT) {
+    joyY = 1023 - joyY;
+  }
+  bool upperBoundMode = (digitalRead(BOUND_MODE_SW_PIN) == LOW);
+
+  bool joyActive = false;
+  uint8_t joyDir = REVERSE_DIR;
+  unsigned long joyDelayUs = JOY_SLOW_DELAY_US;
+
+  if (joyY < JOY_CENTER - JOY_DEADZONE) {
+    joyActive = true;
+    joyDir = REVERSE_DIR;
+    joyDelayUs = map(joyY, JOY_CENTER - JOY_DEADZONE, 0, JOY_SLOW_DELAY_US, JOY_FAST_DELAY_US);
+  } else if (joyY > JOY_CENTER + JOY_DEADZONE) {
+    joyActive = true;
+    joyDir = !REVERSE_DIR;
+    joyDelayUs = map(joyY, JOY_CENTER + JOY_DEADZONE, 1023, JOY_SLOW_DELAY_US, JOY_FAST_DELAY_US);
+  }
+
+  for (int i = 0; i < 4; i++) {
+    bool jogBtnPressed = (digitalRead(motors[i].revBtnPin) == LOW);
+
+    if (jogBtnPressed) {
+      if (upperBoundMode) {
+        motors[i].activeTrim = TRIM_UPPER;
+        stepMotor(motors[i], !REVERSE_DIR, motors[i].currentDelayUs, nowUs, true, false);
+      } else {
+        motors[i].activeTrim = TRIM_LOWER;
+        stepMotor(motors[i], REVERSE_DIR, motors[i].currentDelayUs, nowUs, true, false);
+      }
+    } else {
+      if (motors[i].activeTrim == TRIM_LOWER) {
+        motors[i].maxSteps -= motors[i].currentSteps;
+        if (motors[i].maxSteps < 0) {
+          motors[i].maxSteps = 0;
+        }
+        motors[i].currentSteps = 0;
+        motors[i].activeTrim = TRIM_NONE;
+      } else if (motors[i].activeTrim == TRIM_UPPER) {
+        motors[i].maxSteps = (motors[i].currentSteps > 0) ? motors[i].currentSteps : 0;
+        motors[i].activeTrim = TRIM_NONE;
+      }
+
+      if (i == 0 && joyActive) {
+        motors[i].currentDelayUs = START_DELAY_US;
+        stepMotor(motors[i], joyDir, joyDelayUs, nowUs, false, true);
+      } else {
+        stopMotor(motors[i]);
+      }
+    }
+  }
+}
